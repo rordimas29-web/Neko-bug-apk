@@ -1,0 +1,110 @@
+name: Build KUCING APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "**" ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate project or extract ZIP automatically
+        id: find_project
+        run: |
+          set -e
+          PROJECT_ROOT=""
+
+          # Fungsi mencari folder root project Android yang valid (berisi settings.gradle, app/build.gradle, dan gradlew)
+          find_android_root() {
+            local search_dir="$1"
+            while IFS= read -r -d '' sg; do
+              dir=$(dirname "$sg")
+              if [ -f "$dir/app/build.gradle" ] && [ -f "$dir/gradlew" ]; then
+                echo "$dir"
+                return 0
+              fi
+            done < <(find "$search_dir" -maxdepth 5 -type f -name "settings.gradle" -print0 2>/dev/null)
+            return 1
+          }
+
+          # 1. Cek jika file project sudah diekstrak langsung di repository (termasuk jika ada folder pembungkus)
+          if found=$(find_android_root "."); then
+            echo "Project Android ditemukan langsung di: $found"
+            PROJECT_ROOT="$found"
+          else
+            # 2. Cari semua file .zip di seluruh subfolder repository (tidak bergantung nama file)
+            echo "Mencari file ZIP project Android KUCING di seluruh repository..."
+            mkdir -p .tmp_extract
+            idx=0
+            while IFS= read -r -d '' zipfile; do
+              idx=$((idx + 1))
+              dest=".tmp_extract/zip_$idx"
+              mkdir -p "$dest"
+              echo "Memeriksa arsip: $zipfile"
+              if unzip -q "$zipfile" -d "$dest" 2>/dev/null; then
+                if found=$(find_android_root "$dest"); then
+                  # Verifikasi apakah ZIP ini berisi project Android KUCING
+                  if grep -qi "KUCING" "$found/settings.gradle" || grep -qi "com.kucing" "$found/app/build.gradle"; then
+                    echo "Project Android KUCING ditemukan di dalam $zipfile -> $found"
+                    PROJECT_ROOT="$found"
+                    break
+                  elif [ -z "$PROJECT_ROOT" ]; then
+                    PROJECT_ROOT="$found"
+                  fi
+                fi
+              fi
+            done < <(find . -path "./.git" -prune -o -path "./.tmp_extract" -prune -o -type f -iname "*.zip" -print0)
+          fi
+
+          if [ -z "$PROJECT_ROOT" ]; then
+            echo "::error::Tidak ditemukan project Android KUCING maupun file ZIP yang berisi settings.gradle, app/build.gradle, dan gradlew di repository ini."
+            exit 1
+          fi
+
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Menggunakan root project Android: $PROJECT_ROOT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          sed -i 's/$//' gradlew
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Locate generated APK
+        run: |
+          APK_FILE=$(find "$PROJECT_ROOT/app/build/outputs/apk/debug" -type f -name "*.apk" | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            echo "::error::File APK debug tidak ditemukan setelah proses build!"
+            exit 1
+          fi
+          echo "APK ditemukan: $APK_FILE"
+          echo "APK_PATH=$APK_FILE" >> "$GITHUB_ENV"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KUCING-APK
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
